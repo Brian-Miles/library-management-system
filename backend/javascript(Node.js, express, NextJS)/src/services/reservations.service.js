@@ -18,6 +18,17 @@ function assertCanAccess(reservation, currentUser) {
   }
 }
 
+// The logged-in person must still exist in the members table and be active.
+async function assertActiveMember(currentUser) {
+  const member = await reservationsRepository.findMemberById(currentUser.id);
+  if (!member) {
+    throw new ApiError(401, 'Your account no longer exists');
+  }
+  if (!member.is_active) {
+    throw new ApiError(403, 'Your membership is not active');
+  }
+}
+
 // GET /reservations
 async function listReservations(currentUser, { status, page, limit }) {
   const offset = (page - 1) * limit;
@@ -51,24 +62,41 @@ async function getReservation(currentUser, reservationId) {
 }
 
 // POST /reservations
+//
+// The member check happens first, outside the transaction, so a bad account never locks a book.
+// The rest runs as ONE transaction with the book's row locked. Two people reserving the same
+// book at the same moment therefore take turns: the second one waits, then sees the first
+// one's reservation and is refused if it is a duplicate. If anything fails, nothing is saved.
 async function createReservation(currentUser, { book_id: bookId }) {
-  const book = await reservationsRepository.findBookAvailability(bookId);
-  if (!book) {
-    throw new ApiError(404, 'Book not found');
-  }
+  await assertActiveMember(currentUser);
 
-  // A book with a free copy should be borrowed, not reserved.
-  if (book.available_copies > 0) {
-    throw new ApiError(422, 'This book is available now, so it can be borrowed instead of reserved');
-  }
+  return reservationsRepository.withTransaction(async (connection) => {
+    const bookExists = await reservationsRepository.lockBook(bookId, connection);
+    if (!bookExists) {
+      throw new ApiError(404, 'Book not found');
+    }
 
-  const existing = await reservationsRepository.findActiveByBookAndMember(bookId, currentUser.id);
-  if (existing) {
-    throw new ApiError(409, 'You already have an active reservation for this book');
-  }
+    // A book with a free copy should be borrowed, not reserved.
+    const book = await reservationsRepository.findBookAvailability(bookId, connection);
+    if (book.available_copies > 0) {
+      throw new ApiError(422, 'This book is available now, so it can be borrowed instead of reserved');
+    }
 
-  const newId = await reservationsRepository.create({ bookId, memberId: currentUser.id });
-  return reservationsRepository.findById(newId);
+    const existing = await reservationsRepository.findActiveByBookAndMember(
+      bookId,
+      currentUser.id,
+      connection
+    );
+    if (existing) {
+      throw new ApiError(409, 'You already have an active reservation for this book');
+    }
+
+    const newId = await reservationsRepository.create(
+      { bookId, memberId: currentUser.id },
+      connection
+    );
+    return reservationsRepository.findById(newId, connection);
+  });
 }
 
 // DELETE /reservations/{reservation_id}
@@ -83,6 +111,9 @@ async function cancelReservation(currentUser, reservationId) {
     throw new ApiError(409, `A ${reservation.status} reservation cannot be cancelled`);
   }
 
+  // The update only changes a row that is still waiting, so a double click or a second
+  // request cannot cancel it twice. The people behind it move up because queue_position
+  // is counted from the waiting rows each time it is read.
   const changed = await reservationsRepository.markCancelled(reservationId);
   if (!changed) {
     throw new ApiError(409, 'The reservation could not be cancelled because its status changed');

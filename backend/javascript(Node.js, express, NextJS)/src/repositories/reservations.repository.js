@@ -7,9 +7,15 @@ const pool = require('../config/database');
 //   status is one of: waiting, fulfilled, cancelled, expired
 //   books(id, total_copies) - there is NO available_copies column, so availability is
 //   worked out as total_copies minus the loans that have not been returned yet.
+//   members(id, is_active)
+//
+// Every function takes an optional last argument, db. By default it is the shared pool.
+// Inside withTransaction() the service passes the transaction's connection instead, so
+// several calls run as one unit.
 
 // A reservation plus its place in the waiting line for that book.
 // queue_position is only filled in for reservations that are still waiting.
+// The line is first come, first served: oldest reserved_at first, then lowest id.
 const SELECT_RESERVATION = `
   SELECT
     r.id,
@@ -29,8 +35,25 @@ const SELECT_RESERVATION = `
   FROM reservations r
 `;
 
+// Runs work(connection) as one transaction: everything is saved together, or nothing is.
+// It borrows a connection from the shared pool and always gives it back.
+async function withTransaction(work) {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const result = await work(connection);
+    await connection.commit();
+    return result;
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
 // Lists reservations. memberId limits the result to one member (null = everyone).
-async function findAll({ memberId, status, limit, offset }) {
+async function findAll({ memberId, status, limit, offset }, db = pool) {
   const conditions = [];
   const values = [];
 
@@ -45,11 +68,11 @@ async function findAll({ memberId, status, limit, offset }) {
 
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  const [rows] = await pool.query(
+  const [rows] = await db.query(
     `${SELECT_RESERVATION} ${where} ORDER BY r.reserved_at DESC, r.id DESC LIMIT ? OFFSET ?`,
     [...values, limit, offset]
   );
-  const [[{ total }]] = await pool.query(
+  const [[{ total }]] = await db.query(
     `SELECT COUNT(*) AS total FROM reservations r ${where}`,
     values
   );
@@ -57,14 +80,14 @@ async function findAll({ memberId, status, limit, offset }) {
   return { rows, total: Number(total) };
 }
 
-async function findById(id) {
-  const [rows] = await pool.query(`${SELECT_RESERVATION} WHERE r.id = ?`, [id]);
+async function findById(id, db = pool) {
+  const [rows] = await db.query(`${SELECT_RESERVATION} WHERE r.id = ?`, [id]);
   return rows[0] || null;
 }
 
 // Returns the member's reservation for this book that is still waiting, if any.
-async function findActiveByBookAndMember(bookId, memberId) {
-  const [rows] = await pool.query(
+async function findActiveByBookAndMember(bookId, memberId, db = pool) {
+  const [rows] = await db.query(
     `SELECT id FROM reservations
      WHERE book_id = ? AND member_id = ? AND status = 'waiting'
      LIMIT 1`,
@@ -73,10 +96,18 @@ async function findActiveByBookAndMember(bookId, memberId) {
   return rows[0] || null;
 }
 
+// Locks the book's row until the transaction ends. Anyone else trying to reserve the same
+// book waits here, so the checks and the insert that follow cannot interleave with theirs.
+// Must be called inside withTransaction(). Returns false if the book does not exist.
+async function lockBook(bookId, db) {
+  const [rows] = await db.query('SELECT id FROM books WHERE id = ? FOR UPDATE', [bookId]);
+  return rows.length > 0;
+}
+
 // Checks that a book exists and works out how many copies can be borrowed right now.
 // CAST(... AS SIGNED) stops MySQL raising an error if the subtraction goes below zero.
-async function findBookAvailability(bookId) {
-  const [rows] = await pool.query(
+async function findBookAvailability(bookId, db = pool) {
+  const [rows] = await db.query(
     `SELECT
        b.id,
        CAST(b.total_copies AS SIGNED) - (
@@ -93,9 +124,18 @@ async function findBookAvailability(bookId) {
   return { id: rows[0].id, available_copies: Number(rows[0].available_copies) };
 }
 
+// Used to check that the logged-in member still exists and is active.
+async function findMemberById(memberId, db = pool) {
+  const [rows] = await db.query('SELECT id, is_active FROM members WHERE id = ?', [memberId]);
+  if (!rows[0]) {
+    return null;
+  }
+  return { id: rows[0].id, is_active: Boolean(rows[0].is_active) };
+}
+
 // Timestamps are stored in UTC, set by the backend (see the schema header).
-async function create({ bookId, memberId }) {
-  const [result] = await pool.query(
+async function create({ bookId, memberId }, db = pool) {
+  const [result] = await db.query(
     `INSERT INTO reservations (book_id, member_id, status, reserved_at)
      VALUES (?, ?, 'waiting', UTC_TIMESTAMP(3))`,
     [bookId, memberId]
@@ -103,8 +143,8 @@ async function create({ bookId, memberId }) {
   return result.insertId;
 }
 
-async function markCancelled(id) {
-  const [result] = await pool.query(
+async function markCancelled(id, db = pool) {
+  const [result] = await db.query(
     `UPDATE reservations SET status = 'cancelled'
      WHERE id = ? AND status = 'waiting'`,
     [id]
@@ -113,10 +153,13 @@ async function markCancelled(id) {
 }
 
 module.exports = {
+  withTransaction,
   findAll,
   findById,
   findActiveByBookAndMember,
+  lockBook,
   findBookAvailability,
+  findMemberById,
   create,
   markCancelled,
 };
